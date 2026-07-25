@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import sys
+
+from datetime import date, timedelta
+
+from parser.demat.etrade import etrade_benefit_history_parser
+from utils import logger, date_utils
+from parser.demat.etrade import etrade_holdings_bystatus_parser
+from parser.demat.etrade import etrade_gains_losses_parser
+from parser.itr import faa3_parser
+from utils.ticker_mapping import ticker_currency_info, ticker_org_info
+from refresh_historic_data import refresh, DEFAULT_START
+import refresh_rbi_rates
+
+# arguments defaults
+script_path = os.path.realpath(os.path.dirname(__file__))
+DEFAULT_OUTPUT_FOLDER_NAME = "output"
+default_output_folder_abs_path = os.path.join(script_path, DEFAULT_OUTPUT_FOLDER_NAME)
+DEFAULT_SOURCE_MODE = "etrade_benefit_history"
+DEFAULT_CALENDER_MODE = "calendar"
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="This is a Python module to generate Indian ITR schedule FA under section A3 automatically"
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        action="store",
+        type=str,
+        default=default_output_folder_abs_path,
+        dest="output_folder",
+        help=f"Specify the absolute path of the absolute path of output folder for JSON data, default = {default_output_folder_abs_path}",
+    )
+    parser.add_argument(
+        "-i",
+        "--input",
+        action="store",
+        dest="input_excel_file",
+        help="Specify the absolute path for input benefit history(BenefitHistory.xlsx) Excel file",
+        required=True,
+    )
+    parser.add_argument(
+        "-m",
+        "--source-mode",
+        action="store",
+        default=DEFAULT_SOURCE_MODE,
+        dest="source_mode",
+        choices=[f"{DEFAULT_SOURCE_MODE}", "etrade_holdings_bystatus"],
+        help=f"Specify the source mode, default = {DEFAULT_SOURCE_MODE}",
+    )
+    parser.add_argument(
+        "-cal",
+        "--calendar-mode",
+        action="store",
+        type=str,
+        default=DEFAULT_CALENDER_MODE,
+        dest="calendar_mode",
+        choices=[f"{DEFAULT_CALENDER_MODE}", "financial"],
+        help=f"Specify the calendar period for consideration, default = {DEFAULT_CALENDER_MODE}",
+    )
+    parser.add_argument(
+        "-ay",
+        "--assessment-year",
+        action="store",
+        dest="assessment_year",
+        type=int,
+        required=True,
+        help="Current year of assessment year. For AY 2019-2020, input will be 2019. Input will be of type integer",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        dest="debug",
+        default=False,
+        help="Enable the debug logs",
+    )
+    parser.add_argument(
+        "--skip-refresh",
+        action="store_true",
+        dest="skip_refresh",
+        default=False,
+        help="Skip refreshing historic share prices from Yahoo Finance and use the "
+        "bundled historic_data CSVs instead (useful when offline)",
+    )
+    parser.add_argument(
+        "-g",
+        "--gains-losses",
+        action="store",
+        dest="gains_losses_file",
+        default=None,
+        help="Optional absolute path to an E*Trade Gains & Losses export "
+        "(G&L_Expanded.xlsx). When provided, sold shares are reconciled into "
+        "the A3 output (closing balance and sale proceeds).",
+    )
+
+    args = parser.parse_args()
+
+    logger.DEBUG = args.debug
+    etrade_benefit_history_parser.DEBUG = args.debug
+    etrade_holdings_bystatus_parser.DEBUG = args.debug
+    etrade_gains_losses_parser.DEBUG = args.debug
+
+    # Refresh before parsing: RSU rows resolve their FMV from the share price CSV
+    # during parsing, so the historic data must be up to date beforehand.
+    if not args.skip_refresh:
+        refresh_historic_data()
+
+    if args.source_mode == "etrade_holdings_bystatus":
+        purchases = etrade_holdings_bystatus_parser.parse(
+            args.input_excel_file, args.output_folder
+        )
+    else:
+        purchases = etrade_benefit_history_parser.parse(
+            args.input_excel_file,
+            args.output_folder,
+            time_bounds=(
+                None,
+                date_utils.calendar_range("calendar", args.assessment_year)[1],
+            ),
+        )
+
+    sales = []
+    if args.gains_losses_file:
+        sales = etrade_gains_losses_parser.parse(
+            args.gains_losses_file, args.output_folder
+        )
+
+    faa3_parser.parse(
+        args.calendar_mode, purchases, args.assessment_year, args.output_folder, sales
+    )
+
+
+def refresh_historic_data():
+    """Best-effort refresh of historic share prices and RBI/FBIL reference rates
+    for every configured ticker. Failures (missing dependency, no network) are
+    logged and ignored so the run falls back to the bundled historic_data."""
+    end = (date.today() + timedelta(days=1)).isoformat()
+    tickers = sorted(ticker_org_info)
+    for ticker in tickers:
+        try:
+            refresh(ticker, DEFAULT_START, end)
+        except SystemExit as err:
+            logger.log(
+                f"Skipping share price refresh for {ticker} ({err}); using bundled "
+                "historic data. Pass --skip-refresh to suppress this."
+            )
+        except Exception as err:
+            logger.log(
+                f"Could not refresh share prices for {ticker} ({err}); "
+                "using bundled historic data."
+            )
+
+    currencies = sorted(
+        {ticker_currency_info[ticker] for ticker in tickers if ticker in ticker_currency_info}
+    )
+    if currencies:
+        try:
+            refresh_rbi_rates.refresh(
+                currencies, refresh_rbi_rates.DEFAULT_START, date.today().isoformat()
+            )
+        except SystemExit as err:
+            logger.log(
+                f"Skipping reference rate refresh ({err}); using bundled rates. "
+                "Pass --skip-refresh to suppress this."
+            )
+        except Exception as err:
+            logger.log(
+                f"Could not refresh reference rates ({err}); using bundled rates."
+            )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+        logger.log("On your left!")
+    except KeyboardInterrupt:
+        logger.log("Interrupt requested... exiting")
+    sys.exit(0)
